@@ -33,7 +33,7 @@ button.on{background:#1e88e5;color:#fff;border-color:#1e88e5}
 <div class="f"><input id="nm" size="8" aria-label="Ambulance name"><select id="sv"><option value="3">Critical</option><option value="2">Serious</option><option value="1">Mild</option></select>
 <select id="dp"><option>CARDIAC</option><option>TRAUMA</option><option>ICU</option></select><select id="bg"><option>O+</option><option>A+</option><option>B+</option><option>AB+</option><option>O-</option></select></div>
 <div class="f"><select id="hs" aria-label="Destination hospital"></select></div>
-<label class="mut"><input type="checkbox" id="man"> Manual position (tap the map instead of GPS)</label>
+<div class="f mut"><label><input type="checkbox" id="man"> Manual start</label><label><input type="checkbox" id="sim"> Simulate driving</label><select id="spd"><option value="1">x1</option><option value="5" selected>x5</option><option value="10">x10</option></select><label><input type="checkbox" id="fol" checked> Follow</label></div><div class="mut">Manual or simulate: tap the map to set the start point.</div>
 <div class="f" style="margin-top:6px"><button id="go">Start trip</button><button id="stop">Stop</button></div>
 <div id="mystat"></div></div>
 
@@ -54,8 +54,8 @@ const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"").slice(0,24)||"x";
 const SEV={1:"Mild",2:"Serious",3:"Critical"},COL=["#e53935","#1e88e5","#8e24aa","#f57c00","#00897b"];
-let map,Marker,tab="amb",hosps={},ambs={},acks={},polys=[],marks={},watchId=null,lastPlan=0,lastPlanPos=null,hpos=null,myHid="";
-const me={id:"AMB-"+(10+Math.floor(Math.random()*90)),on:false,pos:null,eta:0,ratio:1,note:"",hid:""};
+let map,Marker,tab="amb",hosps={},ambs={},acks={},polys=[],marks={},watchId=null,lastPlan=0,lastPlanPos=null,hpos=null,myHid="",mv={},trails={},lines={},rl={},followId="",lastFol=0,lastFolH=0;
+const me={pts:[],cum:[0],ins:[],prog:0,dist:0,eta0:0,delay:0,speed:0,rt:[],id:"AMB-"+(10+Math.floor(Math.random()*90)),on:false,pos:null,eta:0,ratio:1,note:"",hid:""};
 $("nm").value=me.id;
 try{myHid=localStorage.getItem("hid")||""}catch(e){}
 
@@ -67,21 +67,25 @@ const db=(p,m,b)=>fetch(DB+"/"+p+".json",{method:m||"GET",body:b?JSON.stringify(
 function initApp(){
   if(TT_KEY.indexOf("YOUR_")===0||DB.indexOf("YOUR-")>=0){const w=$("warn");w.style.display="block";w.textContent="Setup needed: put your TomTom key and Firebase URL at the top of the script.";return}
   map=L.map("map").setView([20.59,78.96],5);
-  L.tileLayer("https://api.tomtom.com/map/1/tile/basic/main/{z}/{x}/{y}.png?key="+encodeURIComponent(TT_KEY),{maxZoom:18,attribution:"&copy; TomTom"}).addTo(map);
-  L.tileLayer("https://api.tomtom.com/traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key="+encodeURIComponent(TT_KEY),{maxZoom:18,opacity:.8}).addTo(map);  // live traffic colours
+  const K=encodeURIComponent(TT_KEY),TS="https://api.tomtom.com/";
+  const T=(l,st)=>L.tileLayer(TS+"map/1/tile/"+l+"/"+st+"/{z}/{x}/{y}.png?key="+K,{maxZoom:18,attribution:"&copy; TomTom"});
+  const std=T("basic","main").addTo(map);
+  const flow=L.tileLayer(TS+"traffic/map/4/tile/flow/relative/{z}/{x}/{y}.png?key="+K,{maxZoom:18,opacity:.8}).addTo(map);
+  const inc=L.tileLayer(TS+"traffic/map/4/tile/incidents/s1/{z}/{x}/{y}.png?key="+K,{maxZoom:18});
+  L.control.layers({"Standard":std,"Night":T("basic","night"),"Satellite":T("hybrid","main")},{"Traffic flow":flow,"Incidents":inc}).addTo(map);
   Marker=true;
   map.on("click",e=>{const p={lat:e.latlng.lat,lng:e.latlng.lng};
     if(tab==="hosp"){hpos=p;$("sync").textContent="Hospital location set. Press Register."}
-    else if($("man").checked){me.pos=p;if(me.on)plan(true)}render()});
+    else if($("man").checked||$("sim").checked){me.pos=p;if(me.on)plan(true)}render()});
   if(navigator.geolocation)navigator.geolocation.getCurrentPosition(p=>map.setView([p.coords.latitude,p.coords.longitude],14),()=>{});
-  setInterval(poll,3000);poll();
+  setInterval(poll,3000);setInterval(step,250);anim();poll();
 }
 
 async function plan(force){
   const h=hosps[$("hs").value];if(!h||!me.pos)return;
   if(!force&&lastPlanPos&&dist(lastPlanPos,me.pos)<200&&Date.now()-lastPlan<20000)return;
   lastPlan=Date.now();lastPlanPos=me.pos;let data;
-  try{const u="https://api.tomtom.com/routing/1/calculateRoute/"+me.pos.lat+","+me.pos.lng+":"+h.lat+","+h.lng+"/json?key="+encodeURIComponent(TT_KEY)+"&traffic=true&maxAlternatives=2&routeType=fastest&travelMode=car&computeTravelTimeFor=all";
+  try{const u="https://api.tomtom.com/routing/1/calculateRoute/"+me.pos.lat+","+me.pos.lng+":"+h.lat+","+h.lng+"/json?key="+encodeURIComponent(TT_KEY)+"&traffic=true&maxAlternatives=2&routeType=fastest&travelMode=car&computeTravelTimeFor=all&instructionsType=text&language=en-GB";
     const r=await fetch(u);data=await r.json();if(!r.ok)throw new Error((data.error&&data.error.description)||r.status)}
   catch(e){me.note="Routing error: "+(e&&e.message||e);return}
   const routes=data.routes||[];if(!routes.length){me.note="No route found";return}
@@ -90,12 +94,31 @@ async function plan(force){
   const def=routes[0],b=routes[best],sm=b.summary,free=sm.travelTimeInSeconds-(sm.trafficDelayInSeconds||0);
   me.eta=T(b);me.ratio=free>0?T(b)/free:1;
   me.note=(best!==0&&T(b)<0.85*T(def))?"Heavy traffic on the main road. AI switched to an alternative and saves "+Math.round((T(def)-T(b))/60)+" min.":"Main route is the fastest right now.";
+  const pts=[];b.legs.forEach(l=>l.points.forEach(p=>pts.push([p.latitude,p.longitude])));
+  me.pts=pts;me.cum=cum(pts);me.prog=0;me.eta0=T(b);me.delay=Math.round((sm.trafficDelayInSeconds||0)/60);me.ins=(b.guidance&&b.guidance.instructions)||[];
+  const st=Math.max(1,Math.ceil(pts.length/80));me.rt=pts.filter((p,i)=>i%st===0).map(p=>[+p[0].toFixed(5),+p[1].toFixed(5)]);
   polys.forEach(p=>p.remove());polys=[];
   routes.forEach((r,i)=>{const pts=[];r.legs.forEach(l=>l.points.forEach(p=>pts.push([p.latitude,p.longitude])));
     polys.push(L.polyline(pts,{color:i===best?"#2ecc71":"#888",weight:i===best?7:4,opacity:i===best?1:.6}).addTo(map))})
 }
+function cum(p){const c=[0];for(let i=1;i<p.length;i++)c.push(c[i-1]+dist({lat:p[i-1][0],lng:p[i-1][1]},{lat:p[i][0],lng:p[i][1]}));return c}
+function atD(d){const c=me.cum,p=me.pts;let i=1;while(i<c.length-1&&c[i]<d)i++;const f=c[i]>c[i-1]?(d-c[i-1])/(c[i]-c[i-1]):0;return{lat:p[i-1][0]+(p[i][0]-p[i-1][0])*f,lng:p[i-1][1]+(p[i][1]-p[i-1][1])*f}}
+function nearIdx(){let b=0,bd=1e12;me.pts.forEach((p,i)=>{const d=(p[0]-me.pos.lat)**2+(p[1]-me.pos.lng)**2;if(d<bd){bd=d;b=i}});return b}
+function step(){if(!me.on||!me.pts.length||!me.pos)return;const tot=me.cum[me.cum.length-1],sm=$("sim").checked;
+  if(sm){me.prog=Math.min(tot,me.prog+13.9*(+$("spd").value)*0.25);me.pos=atD(me.prog);me.speed=50}else me.prog=me.cum[nearIdx()];
+  me.dist=tot-me.prog;me.eta=Math.round(me.eta0*(tot?me.dist/tot:0));
+  if($("fol").checked&&Date.now()-lastFol>1500){lastFol=Date.now();map.setView([me.pos.lat,me.pos.lng],Math.max(map.getZoom(),15),{animate:true})}
+  render()}
+const pill=(t,c)=>'<div style="padding:3px 7px;border-radius:12px;color:#fff;font:600 11px system-ui;border:2px solid #fff;white-space:nowrap;background:'+c+'">'+esc(t)+'</div>';
+function mk(key,pos,html,used,dur){used[key]=1;let o=mv[key];
+  if(!o){o={m:L.marker([pos.lat,pos.lng],{icon:L.divIcon({html:html,className:"",iconSize:null})}).addTo(map),a:pos,b:pos,t:0,h:html,d:dur};mv[key]=o}
+  else{if(o.h!==html){o.h=html;o.m.setIcon(L.divIcon({html:html,className:"",iconSize:null}))}const c=o.m.getLatLng();o.a={lat:c.lat,lng:c.lng};o.b=pos;o.t=performance.now();o.d=dur}}
+function anim(){const n=performance.now();for(const k in mv){const o=mv[k],f=Math.min(1,(n-o.t)/(o.d||1));o.m.setLatLng([o.a.lat+(o.b.lat-o.a.lat)*f,o.a.lng+(o.b.lng-o.a.lng)*f])}requestAnimationFrame(anim)}
+function trail(id,pt){const t=trails[id]=trails[id]||[],l=t[t.length-1];if(!l||l[0]!==pt[0]||l[1]!==pt[1])t.push(pt);if(t.length>40)t.shift();
+  (lines["t"+id]=lines["t"+id]||L.polyline([],{color:"#f57c00",weight:3,dashArray:"2 6"}).addTo(map)).setLatLngs(t)}
+function showRt(id,rt){if(!rt||!rt.length)return;(rl[id]=rl[id]||L.polyline([],{color:"#2ecc71",weight:3,dashArray:"8 6",opacity:.8}).addTo(map)).setLatLngs(rt)}
 const tLabel=r=>r<1.15?"Clear":r<1.5?"Moderate traffic":"Heavy traffic";
-function push(){if(!me.pos)return;db("amb/"+me.id,"PUT",{name:me.id,sev:me.sev,dept:me.dept,bg:me.bg,hid:me.hid,lat:me.pos.lat,lng:me.pos.lng,eta:me.eta,ratio:me.ratio,ts:Date.now()}).catch(()=>{})}
+function push(){if(!me.pos)return;db("amb/"+me.id,"PUT",{name:me.id,sev:me.sev,dept:me.dept,bg:me.bg,hid:me.hid,lat:me.pos.lat,lng:me.pos.lng,eta:me.eta,ratio:me.ratio,speed:Math.round(me.speed||0),dist:Math.round(me.dist||0),rt:me.rt,ts:Date.now()}).catch(()=>{})}
 async function poll(){
   try{const r=await Promise.all(["amb","ack","hosp"].map(n=>db(n)));ambs=r[0]||{};acks=r[1]||{};hosps=r[2]||{};$("sync").textContent="Live sync on";fillHosp()}
   catch(e){$("sync").textContent="Sync error: check the Firebase URL and rules"}
@@ -110,30 +133,35 @@ function startTrip(){
   if(me.on)return;if(!hosps[$("hs").value]){me.note="Register a hospital first (Hospital tab).";render();return}
   me.id=slug($("nm").value).toUpperCase()||me.id;me.sev=+$("sv").value;me.dept=$("dp").value;me.bg=$("bg").value;me.hid=$("hs").value;
   me.on=true;me.note="Planning route…";db("ack/"+me.id,"DELETE").catch(()=>{});
-  if(!$("man").checked){if(!navigator.geolocation){me.note="GPS not available. Use manual position.";me.on=false;render();return}
-    watchId=navigator.geolocation.watchPosition(p=>{me.pos={lat:p.coords.latitude,lng:p.coords.longitude}},()=>{me.note="GPS blocked. Allow location or use manual position."},{enableHighAccuracy:true})}
+  if($("man").checked||$("sim").checked){if(!me.pos){me.note="Tap the map to set the start point.";me.on=false;render();return}}
+  else{if(!navigator.geolocation){me.note="GPS not available. Use manual position.";me.on=false;render();return}
+    watchId=navigator.geolocation.watchPosition(p=>{me.pos={lat:p.coords.latitude,lng:p.coords.longitude};me.speed=(p.coords.speed||0)*3.6},()=>{me.note="GPS blocked. Allow location or use manual position."},{enableHighAccuracy:true})}
   plan(true).then(()=>{push();render()});render();
 }
 function stopTrip(arrived){me.on=false;if(watchId!==null){navigator.geolocation.clearWatch(watchId);watchId=null}
-  polys.forEach(p=>p.remove());polys=[];db("amb/"+me.id,"DELETE").catch(()=>{});if(!arrived)me.note="";render()}
-function mk(key,pos,text,color,used){used[key]=1;
-  const ic=L.divIcon({html:'<div style="padding:3px 7px;border-radius:12px;color:#fff;font:600 11px system-ui;border:2px solid #fff;white-space:nowrap;background:'+color+'">'+esc(text)+'</div>',className:"",iconSize:null});
-  if(!marks[key])marks[key]=L.marker([pos.lat,pos.lng],{icon:ic}).addTo(map);else{marks[key].setLatLng([pos.lat,pos.lng]);marks[key].setIcon(ic)}}
+  polys.forEach(p=>p.remove());polys=[];me.pts=[];me.dist=0;db("amb/"+me.id,"DELETE").catch(()=>{});if(!arrived)me.note="";render()}
 function render(){
   const ids=Object.keys(ambs).filter(i=>act(ambs[i])).sort((a,b)=>prio(ambs[b])-prio(ambs[a]));
-  if(map&&Marker){const used={};ids.forEach((id,i)=>mk("a"+id,{lat:Number(ambs[id].lat),lng:Number(ambs[id].lng)},id,COL[i%5],used));
-    Object.keys(hosps).forEach(h=>mk("h"+h,{lat:hosps[h].lat,lng:hosps[h].lng},"+ "+hosps[h].name,"#c62828",used));
-    if(hpos&&tab==="hosp")mk("hp",hpos,"New hospital","#6b7b90",used);
-    Object.keys(marks).forEach(k=>{if(!used[k]){marks[k].remove();delete marks[k]}})}
+  if(map&&Marker){const used={};ids.forEach((id,i)=>{const a=ambs[id];if(me.on&&id===me.id)return;const p=[+a.lat,+a.lng];
+      mk("a"+id,{lat:p[0],lng:p[1]},pill("\u{1F691} "+id+(a.speed?" "+a.speed+" km/h":""),COL[i%5]),used,2800);trail(id,p);showRt(id,a.rt)});
+    if(me.pos){mk("me",me.pos,pill("\u{1F691} "+me.id+(me.on?" "+Math.round(me.speed||0)+" km/h":" (start)"),"#1e88e5"),used,300);if(me.on)trail("me",[me.pos.lat,me.pos.lng])}
+    Object.keys(hosps).forEach(h=>mk("h"+h,{lat:hosps[h].lat,lng:hosps[h].lng},pill("+ "+hosps[h].name,"#c62828"),used,1));
+    if(hpos&&tab==="hosp")mk("hp",hpos,pill("New hospital","#6b7b90"),used,1);
+    Object.keys(mv).forEach(k=>{if(!used[k]){mv[k].m.remove();delete mv[k]}});
+    [lines,rl].forEach(o=>Object.keys(o).forEach(k=>{const id=k.replace(/^t/,"");if(!(ids.indexOf(id)>=0||id==="me"&&me.on)&&o[k]){o[k].remove();delete o[k]}}));
+    const fa=ambs[followId];if(fa&&!me.on&&Date.now()-lastFolH>2000){lastFolH=Date.now();map.panTo([+fa.lat,+fa.lng])}}
   let s="";
   if(me.on){let give="";ids.forEach(id=>{const a=ambs[id];if(id!==me.id&&me.pos&&ambs[me.id]&&prio(a)>prio(ambs[me.id])&&dist(me.pos,{lat:+a.lat,lng:+a.lng})<300)give="Give way: "+id+" has priority nearby."});
-    s='<div class="row"><span><b>'+esc(me.id)+'</b> en route<br><span class="mut">'+esc(tLabel(me.ratio))+'</span></span><span>ETA '+Math.round(me.eta/60*10)/10+' min</span></div>';
+    const ni=me.ins.find(i=>i.routeOffsetInMeters>me.prog+15),clk=new Date(Date.now()+me.eta*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+    s='<div class="row"><span><b>'+esc(me.id)+'</b> en route<br><span class="mut">'+esc(tLabel(me.ratio))+(me.delay?", delay "+me.delay+" min":"")+'</span></span><span>ETA '+Math.round(me.eta/60*10)/10+' min<br><span class="mut">arrive '+clk+'</span></span></div>';
+    s+='<div class="row"><span>Distance left</span><span>'+(me.dist/1000).toFixed(1)+' km, '+Math.round(me.speed||0)+' km/h</span></div>';
+    if(ni)s+='<div class="row"><span>Next: '+esc(ni.message)+'</span><span>'+Math.round(ni.routeOffsetInMeters-me.prog)+' m</span></div>';
     s+='<div class="row"><span>Hospital</span><span>'+(acks[me.id]?"Bed confirmed":"Notified, waiting")+'</span></div>';
     if(give)s+='<div class="row"><span style="color:#e53935">'+esc(give)+'</span></div>'}
   if(me.note)s+='<div class="row"><span>'+esc(me.note)+'</span></div>';
   $("mystat").innerHTML=s||'<div class="mut">Choose a hospital and press Start trip.</div>';
   const inc=ids.filter(id=>!myHid||ambs[id].hid===myHid);
-  $("inc").innerHTML=inc.map(id=>{const a=ambs[id],v=Number(a.sev);return'<div class="row"><span><b>'+esc(id)+'</b> <span class="b s'+(v>=1&&v<=3?v:1)+'">'+esc(SEV[v]||"")+'</span><br><span class="mut">'+esc(a.dept)+', blood '+esc(a.bg)+', '+esc(tLabel(Number(a.ratio)))+'</span></span><span style="text-align:right">ETA '+Math.round(Number(a.eta)/6)/10+' min<br>'+(acks[id]?'<span style="color:#2e8b57">Confirmed</span>':'<button data-ack="'+esc(id)+'">Confirm bed</button>')+'</span></div>'}).join("")||'<div class="mut">No incoming ambulances</div>';
+  $("inc").innerHTML=inc.map(id=>{const a=ambs[id],v=Number(a.sev);return'<div class="row"><span><b>'+esc(id)+'</b> <span class="b s'+(v>=1&&v<=3?v:1)+'">'+esc(SEV[v]||"")+'</span><br><span class="mut">'+esc(a.dept)+', blood '+esc(a.bg)+', '+esc(tLabel(Number(a.ratio)))+'</span></span><span style="text-align:right">ETA '+Math.round(Number(a.eta)/6)/10+' min<br>'+(a.dist?Math.round(a.dist/100)/10+' km<br>':'')+(acks[id]?'<span style="color:#2e8b57">Confirmed</span>':'<button data-ack="'+esc(id)+'">Confirm bed</button>')+' <button data-trk="'+esc(id)+'">'+(followId===id?'Tracking':'Track')+'</button></span></div>'}).join("")||'<div class="mut">No incoming ambulances</div>';
   $("rank").innerHTML=ids.map((id,i)=>'<div class="row"><span>'+(i+1)+'. <b>'+esc(id)+'</b></span><span class="mut">Priority '+Math.round(prio(ambs[id]))+'</span></div>').join("")||'<div class="mut">No active ambulances</div>';
 }
 function showTab(t){tab=t;["amb","hosp"].forEach(k=>{$("t-"+k).classList.toggle("on",k===t);$("p-"+k).classList.toggle("show",k===t)});render()}
@@ -142,7 +170,7 @@ $("go").onclick=startTrip;$("stop").onclick=()=>stopTrip(false);
 $("hloc").onclick=()=>{if(!navigator.geolocation)return;navigator.geolocation.getCurrentPosition(p=>{hpos={lat:p.coords.latitude,lng:p.coords.longitude};if(map)map.setView([hpos.lat,hpos.lng],14);render()},()=>{$("sync").textContent="Location blocked. Tap the map instead."})};
 $("hreg").onclick=async()=>{const n=$("hn").value.trim();if(!n||!hpos){$("sync").textContent="Enter a name and set the location first.";return}
   myHid=slug(n);try{localStorage.setItem("hid",myHid)}catch(e){}await db("hosp/"+myHid,"PUT",{name:n,lat:hpos.lat,lng:hpos.lng});poll()};
-$("inc").addEventListener("pointerdown",e=>{const b=e.target.closest("[data-ack]");if(!b)return;const id=b.dataset.ack;acks[id]=1;db("ack/"+id,"PUT",{t:Date.now()}).catch(()=>{});render()});
+$("inc").addEventListener("pointerdown",e=>{const t=e.target.closest("[data-trk]");if(t){followId=followId===t.dataset.trk?"":t.dataset.trk;render();return}const b=e.target.closest("[data-ack]");if(!b)return;const id=b.dataset.ack;acks[id]=1;db("ack/"+id,"PUT",{t:Date.now()}).catch(()=>{});render()});
 initApp();
 </script>
 </body>
